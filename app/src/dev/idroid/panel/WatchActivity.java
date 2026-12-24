@@ -97,6 +97,7 @@ public final class WatchActivity extends MainActivity {
         tile.setColor(0xe6292a2e);
         tile.setStroke(Math.max(1, Math.round(dp)), 0x33ffffff);
         button.setBackground(new RippleDrawable(ColorStateList.valueOf(0x36ffffff), tile, null));
+        AppButtonStyle.press(button);
         return button;
     }
 

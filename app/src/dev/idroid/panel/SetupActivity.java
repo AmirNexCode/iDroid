@@ -9,9 +9,17 @@ import android.content.ClipboardManager;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.ColorFilter;
+import android.graphics.Paint;
+import android.graphics.PixelFormat;
+import android.graphics.Rect;
+import android.graphics.RectF;
 import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.net.ConnectivityManager;
 import android.net.Uri;
 import android.os.Build;
@@ -21,6 +29,7 @@ import android.os.Looper;
 import android.provider.Settings;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.widget.Button;
 import android.widget.LinearLayout;
@@ -50,7 +59,8 @@ public final class SetupActivity extends Activity {
     private Step step = Step.WELCOME;
     private final Handler main = new Handler(Looper.getMainLooper());
     private TextView stepLabel, title;
-    private LinearLayout body;
+    private ProgressBar stepProgress;
+    private LinearLayout page, body;
     private ScrollView scroll;
     private Button back, next;
 
@@ -66,6 +76,7 @@ public final class SetupActivity extends Activity {
     private boolean shownCleaning, shownStaging;
     /** A device chosen on the welcome step is being made the app's (Kernel.switchTo takes a moment). */
     private boolean switching;
+    private boolean transitioning;
     /** 向导页同样使用粘性全屏；null 仅在 attach 前。 */
     private ImmersiveMode immersive;
     private int appliedThemeMode = ThemePrefs.SYSTEM;
@@ -91,10 +102,23 @@ public final class SetupActivity extends Activity {
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(ui.bg);
         int pad = dp(24);
-        root.setPadding(pad, dp(32), pad, dp(16));
+        root.setPadding(pad, dp(32), pad, dp(8));
 
-        stepLabel = text(root, "", 13, GREY);
-        title = text(root, "", 28, WHITE);
+        page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+        stepLabel = text(page, "", 13, GREY);
+        stepProgress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        stepProgress.setIndeterminate(false);
+        stepProgress.setMax(100);
+        stepProgress.setProgressDrawable(stepProgressDrawable());
+        stepProgress.setPadding(0, 0, 0, 0);
+        stepProgress.setMinimumHeight(dp(5));
+        LinearLayout.LayoutParams stepProgressParams = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(5));
+        stepProgressParams.topMargin = dp(8);
+        stepProgressParams.bottomMargin = dp(18);
+        page.addView(stepProgress, stepProgressParams);
+        title = text(page, "", 28, WHITE);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setPadding(0, dp(4), 0, dp(16));
 
@@ -103,7 +127,8 @@ public final class SetupActivity extends Activity {
         body.setOrientation(LinearLayout.VERTICAL);
         scroll.addView(body);
         ui.column(body);
-        root.addView(scroll, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
+        page.addView(scroll, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
+        root.addView(page, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
 
         LinearLayout bar = new LinearLayout(this);
         bar.setGravity(Gravity.CENTER_VERTICAL);
@@ -117,10 +142,11 @@ public final class SetupActivity extends Activity {
         });
         flat(back);
         bar.addView(back);
-        bar.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1));
         next = new Button(this);
         primary(next);
         bar.addView(next);
+        pressAnimation(back);
+        pressAnimation(next);
         root.addView(bar);
         setContentView(root);
         // 下载 / 初始化向导也隐藏状态栏与导航栏；root 自身的内边距会叠加刘海安全区。
@@ -202,9 +228,21 @@ public final class SetupActivity extends Activity {
     };
 
     private void go(Step s) {
-        step = s;
-        render();
-        scroll.scrollTo(0, 0);
+        if (transitioning || s == step) return;
+        transitioning = true;
+        back.setEnabled(false);
+        next.setEnabled(false);
+        boolean forward = steps().indexOf(s) > steps().indexOf(step);
+        float distance = dp(28) * (forward ? -1 : 1);
+        page.animate().cancel();
+        page.animate().alpha(0f).translationX(distance).setDuration(110).withEndAction(() -> {
+            step = s;
+            render();
+            scroll.scrollTo(0, 0);
+            page.setTranslationX(-distance);
+            page.animate().alpha(1f).translationX(0f).setDuration(190)
+                    .withEndAction(() -> transitioning = false).start();
+        }).start();
     }
 
     private void render() {
@@ -225,6 +263,9 @@ public final class SetupActivity extends Activity {
         int n = steps.indexOf(step), of = steps.size() - 1;
         stepLabel.setText(n <= 0 ? "" : getString(R.string.setup_step, n, of));
         stepLabel.setVisibility(n <= 0 ? View.GONE : View.VISIBLE);  // the welcome step has none: no empty line
+        stepProgress.setVisibility(n <= 0 ? View.GONE : View.VISIBLE);
+        stepProgress.setContentDescription(n <= 0 ? null : getString(R.string.setup_step, n, of));
+        stepProgress.setProgress(n <= 0 || of <= 0 ? 0 : Math.round(n * 100f / of), true);
         back.setVisibility(n <= 0 ? View.INVISIBLE : View.VISIBLE);
         back.setEnabled(!shownCleaning && !DownloadService.running());
         next.setText(R.string.next);
@@ -246,7 +287,132 @@ public final class SetupActivity extends Activity {
             case FIRMWARE: firmware(); break;
             case FIRST_BOOT: firstBoot(); break;
         }
+        styleNavigationButtons(step == Step.WELCOME && !shownCleaning);
         next.setAlpha(next.isEnabled() ? 1 : 0.4f);
+    }
+
+    private Drawable stepProgressDrawable() {
+        return new RoundedProgressDrawable(ui.line, ui.accent);
+    }
+
+    private static final class RoundedProgressDrawable extends Drawable {
+        private final Paint trackPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF rect = new RectF();
+
+        RoundedProgressDrawable(int trackColor, int fillColor) {
+            trackPaint.setColor(trackColor);
+            fillPaint.setColor(fillColor);
+        }
+
+        @Override
+        public void draw(Canvas canvas) {
+            Rect bounds = getBounds();
+            float radius = bounds.height() / 2f;
+            rect.set(bounds);
+            canvas.drawRoundRect(rect, radius, radius, trackPaint);
+
+            float width = bounds.width() * getLevel() / 10000f;
+            if (width <= 0f) return;
+            if (getLayoutDirection() == View.LAYOUT_DIRECTION_RTL)
+                rect.set(bounds.right - width, bounds.top, bounds.right, bounds.bottom);
+            else
+                rect.set(bounds.left, bounds.top, bounds.left + width, bounds.bottom);
+            canvas.drawRoundRect(rect, radius, radius, fillPaint);
+        }
+
+        @Override
+        protected boolean onLevelChange(int level) {
+            invalidateSelf();
+            return true;
+        }
+
+        @Override
+        public boolean onLayoutDirectionChanged(int layoutDirection) {
+            invalidateSelf();
+            return true;
+        }
+
+        @Override
+        public void setAlpha(int alpha) {
+            trackPaint.setAlpha(alpha);
+            fillPaint.setAlpha(alpha);
+            invalidateSelf();
+        }
+
+        @Override
+        public void setColorFilter(ColorFilter colorFilter) {
+            trackPaint.setColorFilter(colorFilter);
+            fillPaint.setColorFilter(colorFilter);
+            invalidateSelf();
+        }
+
+        @Override
+        public int getOpacity() {
+            return PixelFormat.TRANSLUCENT;
+        }
+    }
+
+    private void styleNavigationButtons(boolean welcome) {
+        back.setAllCaps(false);
+        back.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        back.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        back.setMinWidth(0);
+        back.setPadding(dp(12), 0, dp(12), 0);
+        back.setBackgroundTintList(null);
+        back.setBackground(pill(ui.card, ui.accent, dp(64), ui.line));
+
+        next.setAllCaps(false);
+        next.setTextSize(TypedValue.COMPLEX_UNIT_SP, welcome ? 20 : 16);
+        next.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        next.setMinWidth(0);
+        next.setPadding(dp(16), 0, dp(16), 0);
+        next.setBackgroundTintList(null);
+        next.setBackground(pill(ui.accent, ui.onAccent, dp(welcome ? 72 : 64), Color.TRANSPARENT));
+        if (welcome) {
+            back.setVisibility(View.GONE);
+            next.setLayoutParams(new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(72)));
+        } else {
+            back.setVisibility(View.VISIBLE);
+            LinearLayout.LayoutParams backParams = new LinearLayout.LayoutParams(0, dp(64), 1f);
+            backParams.rightMargin = dp(6);
+            back.setLayoutParams(backParams);
+            LinearLayout.LayoutParams nextParams = new LinearLayout.LayoutParams(0, dp(64), 1f);
+            nextParams.leftMargin = dp(6);
+            next.setLayoutParams(nextParams);
+        }
+    }
+
+    private Drawable pill(int fill, int rippleText, int height, int stroke) {
+        float radius = height / 2f;
+        GradientDrawable shape = new GradientDrawable();
+        shape.setColor(fill);
+        shape.setCornerRadius(radius);
+        if (stroke != Color.TRANSPARENT) shape.setStroke(dp(1), stroke);
+        GradientDrawable mask = new GradientDrawable();
+        mask.setColor(Color.WHITE);
+        mask.setCornerRadius(radius);
+        int rippleColor = (rippleText & 0x00ffffff) | 0x33000000;
+        return new RippleDrawable(ColorStateList.valueOf(rippleColor), shape, mask);
+    }
+
+    private void pressAnimation(View view) {
+        if (view instanceof Button && !ThemePrefs.isDark(view.getContext())) {
+            ((Button) view).setStateListAnimator(null);
+            view.setElevation(0f);
+            view.setTranslationZ(0f);
+        }
+        view.setOnTouchListener((v, event) -> {
+            int action = event.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN) {
+                v.animate().cancel();
+                v.animate().scaleX(0.96f).scaleY(0.96f).setDuration(80).start();
+            } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                v.animate().cancel();
+                v.animate().scaleX(1f).scaleY(1f).setDuration(110).start();
+            }
+            return false;
+        });
     }
 
     // ---- the steps ----
@@ -981,7 +1147,27 @@ public final class SetupActivity extends Activity {
     }
 
     private Button button(LinearLayout parent, String label, View.OnClickListener click) {
-        return ui.button(parent, label, click);
+        Button button = ui.button(parent, label, click);
+        pressAnimation(button);
+        if (parent == body) {
+            LinearLayout.LayoutParams params = (LinearLayout.LayoutParams) button.getLayoutParams();
+            params.width = LinearLayout.LayoutParams.MATCH_PARENT;
+            params.height = dp(56);
+            params.topMargin = dp(10);
+            params.rightMargin = 0;
+            button.setLayoutParams(params);
+            button.setAllCaps(false);
+            button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+            button.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+            button.setGravity(Gravity.CENTER);
+            button.setMaxLines(2);
+            button.setMinWidth(0);
+            button.setPadding(dp(16), 0, dp(16), 0);
+            button.setTextColor(ui.accent);
+            button.setBackgroundTintList(null);
+            button.setBackground(pill(ui.card, ui.accent, dp(56), ui.line));
+        }
+        return button;
     }
 
     private void primary(Button b) {
