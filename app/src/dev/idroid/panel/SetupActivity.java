@@ -258,7 +258,7 @@ public final class SetupActivity extends Activity {
             page.animate().alpha(1f).translationX(0f).setDuration(190)
                     .withEndAction(() -> {
                         transitioning = false;
-                        Step pending = pendingSteps.pollNext(step);
+                        Step pending = pendingSteps.pollNext(step, next.isEnabled());
                         if (pending != null) startTransition(pending);
                     }).start();
         }).start();
@@ -696,6 +696,7 @@ public final class SetupActivity extends Activity {
         probing = true;
         final android.content.Context app = getApplicationContext();
         final Device asked = Device.current(this);
+        final Step probedStep = step;
         final long navigationRevision = pendingSteps.revision();
         new Thread(() -> {
             Gpu.Probe p = Gpu.probe(app);
@@ -704,7 +705,7 @@ public final class SetupActivity extends Activity {
                 gpuFor = asked;
                 probing = false;
                 if (!isFinishing() && !isDestroyed()
-                    && pendingSteps.mayRefresh(navigationRevision, step, transitioning))
+                    && pendingSteps.mayRefresh(navigationRevision, probedStep, step))
                     render();
             });
         }, "gpu probe").start();

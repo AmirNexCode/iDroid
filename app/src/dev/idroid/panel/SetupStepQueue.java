@@ -44,8 +44,8 @@ final class SetupStepQueue<T> {
         return revision;
     }
 
-    boolean mayRefresh(long requestRevision, T rendered, boolean transitioning) {
-        return requestRevision == revision && !transitioning && intended.equals(rendered);
+    boolean mayRefresh(long requestRevision, T probedStep, T rendered) {
+        return requestRevision == revision && probedStep.equals(rendered);
     }
 
     void synchronize(T current) {
@@ -59,9 +59,15 @@ final class SetupStepQueue<T> {
         if (pending.isEmpty() || !pending.peekLast().equals(step)) pending.addLast(step);
     }
 
-    T pollNext(T current) {
+    T pollNext(T current, boolean canAdvance) {
+        int currentIndex = steps.indexOf(current);
         T step;
         while ((step = pending.pollFirst()) != null) {
+            if (steps.indexOf(step) > currentIndex && !canAdvance) {
+                pending.clear();
+                intended = current;
+                return null;
+            }
             if (!step.equals(current)) return step;
         }
         intended = current;
