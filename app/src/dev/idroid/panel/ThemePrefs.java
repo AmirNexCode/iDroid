@@ -77,7 +77,11 @@ final class ThemePrefs {
     }
 
     static int onAccent(Context c) {
-        double lum = android.graphics.Color.luminance(accent(c));
+        return onColor(accent(c));
+    }
+
+    static int onColor(int background) {
+        double lum = android.graphics.Color.luminance(background);
         double whiteContrast = 1.05 / (lum + 0.05);
         double blackContrast = (lum + 0.05) / 0.05;
         return whiteContrast >= blackContrast
