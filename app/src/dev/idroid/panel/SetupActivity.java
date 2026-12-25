@@ -56,8 +56,20 @@ public final class SetupActivity extends Activity {
     private Ui ui;
     private int WHITE, GREY, GREEN, BLUE, AMBER, RED, CARD;  // the palette (Ui), under the names the code reads
 
-    private Step step = Step.WELCOME;
+    private SetupNavigation<Step> navigation;
     private final Handler main = new Handler(Looper.getMainLooper());
+    private final GpuProbeSession.Scheduler probeScheduler = new GpuProbeSession.Scheduler() {
+        @Override
+        public void post(Runnable action) {
+            main.post(action);
+        }
+
+        @Override
+        public GpuProbeSession.Cancelable postDelayed(Runnable action, long delayMs) {
+            main.postDelayed(action, delayMs);
+            return () -> main.removeCallbacks(action);
+        }
+    };
     private TextView stepLabel, title;
     private ProgressBar stepProgress;
     private LinearLayout page, body;
@@ -65,9 +77,12 @@ public final class SetupActivity extends Activity {
     private Button back, next;
 
     // A new guide after a failed boot must not reuse an earlier guide's verdict.
-    private Gpu.Probe gpu;
-    private Device gpuFor;
-    private boolean probing;
+    private GpuProbeSession<Device, Gpu.Probe> probes;
+    /** Longer than every driver attempt's 15 s readiness plus teardown, so a slow fallback can win. */
+    private static final long GPU_PROBE_TIMEOUT_MS = 240_000;
+    private boolean deferredProbeRefresh;
+    private boolean renderCanAdvance;
+    private Step pendingRedirect;
 
     // The firmware step's moving parts, updated in place while a download runs.
     private ProgressBar progress;
@@ -76,7 +91,6 @@ public final class SetupActivity extends Activity {
     private boolean shownCleaning, shownStaging;
     /** A device chosen on the welcome step is being made the app's (Kernel.switchTo takes a moment). */
     private boolean switching;
-    private boolean transitioning;
     /** 向导页同样使用粘性全屏；null 仅在 attach 前。 */
     private ImmersiveMode immersive;
     private int appliedThemeMode = ThemePrefs.SYSTEM;
@@ -135,11 +149,7 @@ public final class SetupActivity extends Activity {
         bar.setPadding(0, dp(12), 0, 0);
         back = new Button(this);
         back.setText(R.string.back);
-        back.setOnClickListener(v -> {
-            java.util.List<Step> steps = steps();
-            int at = steps.indexOf(step);
-            if (at > 0) go(steps.get(at - 1));
-        });
+        back.setOnClickListener(v -> goBack());
         flat(back);
         bar.addView(back);
         next = new Button(this);
@@ -153,24 +163,35 @@ public final class SetupActivity extends Activity {
         immersive = ImmersiveMode.attach(this, root);
 
         opened = Device.current(this);
+        Step initial = Step.WELCOME;
         if (saved != null) {
-            step = Step.valueOf(saved.getString("step", Step.WELCOME.name()));
+            initial = Step.valueOf(saved.getString("step", Step.WELCOME.name()));
             phantomCommands = saved.getBoolean("phantomCommands");
         }
         else if (DownloadService.cleaning())
-            step = getIntent().getBooleanExtra(FIRMWARE_STEP, false) ? Step.FIRMWARE : Step.DEVICE;
-        else if (DownloadService.running() || getIntent().getBooleanExtra(FIRMWARE_STEP, false)) step = Step.FIRMWARE;
-        else if (Kernel.hasFirmware(this) && Setup.phantom(this) == Setup.Phantom.ON) step = Step.BACKGROUND;
-        else if (bootRefused()) step = Step.GPU;
-        else if (Setup.needsMacGuide(this)) step = Step.FIRST_BOOT;
+            initial = getIntent().getBooleanExtra(FIRMWARE_STEP, false) ? Step.FIRMWARE : Step.DEVICE;
+        else if (DownloadService.running() || getIntent().getBooleanExtra(FIRMWARE_STEP, false)) initial = Step.FIRMWARE;
+        else if (Kernel.hasFirmware(this) && Setup.phantom(this) == Setup.Phantom.ON) initial = Step.BACKGROUND;
+        else if (bootRefused()) initial = Step.GPU;
+        else if (Setup.needsMacGuide(this)) initial = Step.FIRST_BOOT;
+        navigation = new SetupNavigation<>(steps(), initial);
+        probes = createProbes();
         UpdateCheck.onLaunch(this);  // a newer release on GitHub: offered in a dialog
     }
 
     @Override
     protected void onSaveInstanceState(Bundle out) {
         super.onSaveInstanceState(out);
-        out.putString("step", step.name());
+        if (navigation != null) out.putString("step", navigation.current().name());
         out.putBoolean("phantomCommands", phantomCommands);
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (probes != null) probes.close();
+        main.removeCallbacks(tick);
+        if (page != null) page.animate().cancel();
+        super.onDestroy();
     }
 
     @Override
@@ -209,14 +230,15 @@ public final class SetupActivity extends Activity {
     private final Runnable tick = new Runnable() {
         @Override
         public void run() {
+            Step current = navigation.current();
             if (shownCleaning != DownloadService.cleaning()
-                    || (!shownCleaning && DownloadService.running() && step != Step.FIRMWARE)
-                    || (!shownCleaning && step == Step.DEVICE && shownStaging != hasStaging())) {
+                    || (!shownCleaning && DownloadService.running() && current != Step.FIRMWARE)
+                    || (!shownCleaning && current == Step.DEVICE && shownStaging != hasStaging())) {
                 render();
-            } else if (step == Step.FIRMWARE && !shownCleaning) {
+            } else if (current == Step.FIRMWARE && !shownCleaning) {
                 if (!firmwareShape().equals(firmwareShape)) render();
                 else updateProgress();
-            } else if (step == Step.BACKGROUND && ++ticks % 2 == 0) {
+            } else if (current == Step.BACKGROUND && ++ticks % 2 == 0) {
                 // Lifted with ADB, or a step done beside the app (split screen), while the page
                 // is open: it says so without a round trip.
                 Setup.Phantom p = Setup.phantom(SetupActivity.this);
@@ -227,59 +249,101 @@ public final class SetupActivity extends Activity {
         }
     };
 
-    private void go(Step s) {
-        if (transitioning || s == step) return;
-        transitioning = true;
-        back.setEnabled(false);
-        next.setEnabled(false);
-        boolean forward = steps().indexOf(s) > steps().indexOf(step);
+    private void goForward() {
+        firmwareNext = false;
+        startDestination(navigation.forward());
+    }
+
+    private void goBack() {
+        firmwareNext = false;
+        startDestination(navigation.back());
+    }
+
+    private void startDestination(Step destination) {
+        if (destination == null) return;
+        startTransition(destination);
+    }
+
+    private void startTransition(Step destination) {
+        if (isFinishing() || isDestroyed()) return;
+        boolean forward = navigation.indexOf(destination) > navigation.indexOf(navigation.current());
         float distance = dp(28) * (forward ? -1 : 1);
         page.animate().cancel();
         page.animate().alpha(0f).translationX(distance).setDuration(110).withEndAction(() -> {
-            step = s;
+            if (isFinishing() || isDestroyed()) return;
+            navigation.pageRendered(destination, false);
             render();
             scroll.scrollTo(0, 0);
             page.setTranslationX(-distance);
             page.animate().alpha(1f).translationX(0f).setDuration(190)
-                    .withEndAction(() -> transitioning = false).start();
+                    .withEndAction(() -> {
+                        if (isFinishing() || isDestroyed()) return;
+                        Step nextStep = navigation.settled();
+                        if (nextStep != null) {
+                            startTransition(nextStep);
+                            return;
+                        }
+                        if (deferredProbeRefresh) {
+                            deferredProbeRefresh = false;
+                            Step current = navigation.current();
+                            if (current == Step.GPU || current == Step.FIRMWARE) render();
+                        }
+                    }).start();
         }).start();
     }
 
     private void render() {
-        body.removeAllViews();
-        progress = null;
+        if (navigation == null || isFinishing() || isDestroyed()) return;
+        Step current = navigation.current();
+        pendingRedirect = null;
+        renderCanAdvance = false;
         // 解包已经占用空间，返回向导时直接显示进度，不再要求第二份安装空间。
         shownCleaning = DownloadService.cleaning();
-        if (DownloadService.running() && !shownCleaning) step = Step.FIRMWARE;
+        boolean running = DownloadService.running();
+        Step redirect = null;
+        if (running && !shownCleaning && current != Step.FIRMWARE)
+            redirect = Step.FIRMWARE;
         // No firmware is fetched for a device iOS would not start on: a guide opened at the
         // firmware's step (Settings, after a system is deleted) has the GPU answer first,
         // and comes back here where it can draw.
-        if (step == Step.FIRMWARE && !shownCleaning && !DownloadService.running() && !Kernel.hasFirmware(this)
-                && !cpuAllowed() && !Boolean.FALSE.equals(cpuRendering())) {
-            step = Step.GPU;
+        if (current == Step.FIRMWARE && !shownCleaning && !running
+                && !Kernel.hasFirmware(this) && !cpuAllowed()
+                && !Boolean.FALSE.equals(cpuRendering())) {
             firmwareNext = true;
+            redirect = Step.GPU;
         }
-        java.util.List<Step> steps = steps();
-        int n = steps.indexOf(step), of = steps.size() - 1;
+        if (redirect != null && redirect != current) {
+            if (!navigation.isTransitioning()) {
+                // Start the transition before drawing the page being left, so a redirect
+                // (FIRMWARE -> GPU on first render) does not flash the wrong page.
+                Step destination = navigation.goTo(redirect);
+                if (destination != null) {
+                    startDestination(destination);
+                    return;
+                }
+                // A forward redirect never bypasses a page whose check blocks Next.
+            } else {
+                pendingRedirect = redirect;
+            }
+        }
+        body.removeAllViews();
+        progress = null;
+        int n = navigation.index(), of = navigation.count() - 1;
         stepLabel.setText(n <= 0 ? "" : getString(R.string.setup_step, n, of));
         stepLabel.setVisibility(n <= 0 ? View.GONE : View.VISIBLE);  // the welcome step has none: no empty line
         stepProgress.setVisibility(n <= 0 ? View.GONE : View.VISIBLE);
         stepProgress.setContentDescription(n <= 0 ? null : getString(R.string.setup_step, n, of));
-        stepProgress.setProgress(n <= 0 || of <= 0 ? 0 : Math.round(n * 100f / of), true);
+        stepProgress.setProgress(SetupRules.progressPercent(n, navigation.count()), true);
         back.setVisibility(n <= 0 ? View.INVISIBLE : View.VISIBLE);
-        back.setEnabled(!shownCleaning && !DownloadService.running());
+        back.setEnabled(!shownCleaning && !running);
         next.setText(R.string.next);
         next.setEnabled(!shownCleaning);
-        next.setOnClickListener(v -> {
-            java.util.List<Step> now = steps();
-            int at = now.indexOf(step);
-            if (at >= 0 && at + 1 < now.size()) go(now.get(at + 1));
-        });
+        next.setOnClickListener(v -> goForward());
         if (shownCleaning) {
             title.setText(words(getText(R.string.firmware_title)));
             text(body, getText(R.string.staging_working), 16, WHITE);
             ui.progress(body, dp(12)).setIndeterminate(true);
-        } else switch (step) {
+        } else switch (current) {
             case WELCOME: welcome(); break;
             case DEVICE: device(); break;
             case GPU: gpu(); break;
@@ -287,8 +351,13 @@ public final class SetupActivity extends Activity {
             case FIRMWARE: firmware(); break;
             case FIRST_BOOT: firstBoot(); break;
         }
-        styleNavigationButtons(step == Step.WELCOME && !shownCleaning);
+        navigation.pageRendered(current, renderCanAdvance && !shownCleaning);
+        styleNavigationButtons(current == Step.WELCOME && !shownCleaning);
         next.setAlpha(next.isEnabled() ? 1 : 0.4f);
+        Step queuedRedirect = pendingRedirect;
+        pendingRedirect = null;
+        if (queuedRedirect != null && queuedRedirect != current && !isFinishing() && !isDestroyed())
+            startDestination(navigation.goTo(queuedRedirect));
     }
 
     private Drawable stepProgressDrawable() {
@@ -434,6 +503,7 @@ public final class SetupActivity extends Activity {
         // Until the switch is made the app is still the device before: Start waits for it, or
         // the steps that follow would be that one's.
         next.setEnabled(!switching);
+        renderCanAdvance = !switching;
     }
 
     /** One device of the welcome step's choice: its system, then its name and what it costs to have. */
@@ -559,6 +629,7 @@ public final class SetupActivity extends Activity {
                 button(body, getString(R.string.firmware_cancel), v -> cancelDownload());
         }
         next.setEnabled(ok);
+        renderCanAdvance = ok;
     }
 
     /** The device's memory as sold: what Android reports, rounded up to the nearest size sold. */
@@ -595,10 +666,14 @@ public final class SetupActivity extends Activity {
         return java.util.Arrays.asList(Step.values());
     }
 
+    private Gpu.Probe gpuResult() {
+        return probes == null ? null : probes.result(Device.current(this));
+    }
+
     /** Whether iOS will draw on the CPU; null while the GPU has not answered for this device. */
     private Boolean cpuRendering() {
-        if (gpu == null || gpuFor != Device.current(this)) return null;
-        return gpu.cpuRendering();
+        Gpu.Probe result = gpuResult();
+        return result == null ? null : result.cpuRendering();
     }
 
     /** The GPU step was come to from the firmware's, which is gone back to once the GPU can draw. */
@@ -669,7 +744,7 @@ public final class SetupActivity extends Activity {
                         finish();
                         return;
                     }
-                    if (!probing) gpu = null;  // asked again: a host for the wallpapers alone now counts
+                    probes.invalidate(Device.current(this));  // asked again: a host for the wallpapers alone now counts
                     render();
                 })
                 .show();
@@ -695,35 +770,53 @@ public final class SetupActivity extends Activity {
         }.run();
     }
 
+    private GpuProbeSession<Device, Gpu.Probe> createProbes() {
+        final android.content.Context app = getApplicationContext();
+        return new GpuProbeSession<Device, Gpu.Probe>(
+                device -> {
+                    if (Device.current(app) != device) return Gpu.Probe.FAILED;
+                    return Gpu.probe(app);
+                },
+                Gpu.Probe.FAILED,
+                GPU_PROBE_TIMEOUT_MS,
+                new GpuProbeSession.Executor() {
+                    @Override
+                    public GpuProbeSession.Task execute(Runnable work) {
+                        Thread thread = new Thread(work, "gpu probe");
+                        thread.start();
+                        return () -> thread.interrupt();
+                    }
+                },
+                probeScheduler,
+                (device, result, timedOut) -> {
+                    if (isFinishing() || isDestroyed() || navigation == null) return;
+                    if (Device.current(this) != device) return;
+                    Step current = navigation.current();
+                    if (current != Step.GPU && current != Step.FIRMWARE) return;
+                    if (navigation.isTransitioning()) {
+                        deferredProbeRefresh = true;
+                        return;
+                    }
+                    render();
+                });
+    }
+
     /** Asks the GPU for its answer, as the GPU step does, where it has not been asked for this device. */
     private void askGpu() {
-        if (gpuFor != Device.current(this) && !probing) gpu = null;
-        if (gpu != null || probing) return;
-        probing = true;
-        final android.content.Context app = getApplicationContext();
-        final Device asked = Device.current(this);
-        new Thread(() -> {
-            Gpu.Probe p = Gpu.probe(app);
-            main.post(() -> {
-                gpu = p;
-                gpuFor = asked;
-                probing = false;
-                if (!isFinishing() && !isDestroyed()
-                        && (step == Step.GPU || step == Step.FIRMWARE))
-                    render();
-            });
-        }, "gpu probe").start();
+        probes.ensure(Device.current(this));
     }
 
     private void gpu() {
         title.setText(words(getText(R.string.gpu_title)));
+        Device device = Device.current(this);
+        Gpu.Probe result = gpuResult();
         if (bootRefused()) text(body, words(getText(R.string.gpu_start_failed)), 16, WHITE);
-        else if (gpu != Gpu.Probe.FAILED) text(body, getString(R.string.gpu_body), 16, WHITE);
+        else if (result != Gpu.Probe.FAILED) text(body, getString(R.string.gpu_body), 16, WHITE);
         boolean allowed = cpuAllowed();
         if (!Gpu.supportsHost()) {
             if (allowed) {
                 item(R.string.gpu_title, getString(R.string.gpu_old_android), AMBER);
-                if (Device.current(this) == Device.PHONE) text(body, getString(R.string.gpu_camera_unavailable), 14, GREY);
+                if (device == Device.PHONE) text(body, getString(R.string.gpu_camera_unavailable), 14, GREY);
             } else {
                 item(R.string.gpu_title, getString(R.string.gpu_required_android), RED);
                 sayWhatChanged();
@@ -731,38 +824,40 @@ public final class SetupActivity extends Activity {
                 offerCpu();
                 next.setEnabled(false);
             }
+            renderCanAdvance = allowed;
             return;
         }
         askGpu();
-        if (gpu == null || gpuFor != Device.current(this)) {
+        result = gpuResult();
+        if (result == null) {
             ProgressBar spinner = new ProgressBar(this);
             spinner.setIndeterminateTintList(ColorStateList.valueOf(GREEN));
             body.addView(spinner, wrap(dp(16)));
             text(body, getString(R.string.gpu_checking), 15, GREY);
             next.setEnabled(false);
+            renderCanAdvance = false;
             return;
         }
         // Require a working GPU or explicit CPU consent, including after an inconclusive check.
-        boolean blocked = gpu.cpuRendering() && !allowed;
+        boolean blocked = SetupRules.gpuBlocked(result.cpuRendering(), allowed);
         if (firmwareNext && !blocked) {
             firmwareNext = false;
-            go(Step.FIRMWARE);
-            return;
+            pendingRedirect = Step.FIRMWARE;
         }
-        int what = gpu.message(Device.current(this), allowed);
-        int color = blocked ? RED : gpu == Gpu.Probe.YES || gpu == Gpu.Probe.APPS ? GREEN
-                : gpu == Gpu.Probe.EXPERIMENTAL ? BLUE : AMBER;
+        int what = result.message(device, allowed);
+        int color = blocked ? RED : result == Gpu.Probe.YES || result == Gpu.Probe.APPS ? GREEN
+                : result == Gpu.Probe.EXPERIMENTAL ? BLUE : AMBER;
         item(R.string.gpu_title, getString(what), color,
-                gpu == Gpu.Probe.EXPERIMENTAL ? Ui.Verdict.INFO
+                result == Gpu.Probe.EXPERIMENTAL ? Ui.Verdict.INFO
                         : color == GREEN ? Ui.Verdict.OK
                         : color == RED ? Ui.Verdict.ERROR : Ui.Verdict.WARN);
-        boolean unsupported = blocked && gpu != Gpu.Probe.FAILED;
+        boolean unsupported = blocked && result != Gpu.Probe.FAILED;
         if (unsupported) sayWhatChanged();
-        if (gpu == Gpu.Probe.NO_HOST || gpu == Gpu.Probe.REFUSED || gpu == Gpu.Probe.FAILED) {
+        if (result == Gpu.Probe.NO_HOST || result == Gpu.Probe.REFUSED || result == Gpu.Probe.FAILED) {
             if (unsupported) text(body, getString(R.string.gpu_required_report), 14, GREY);
-            else if (allowed && Device.current(this) == Device.PHONE)
+            else if (allowed && device == Device.PHONE)
                 text(body, getString(R.string.gpu_camera_unavailable), 14, GREY);
-            String detail = Gpu.probeDetail(this, gpu);
+            String detail = Gpu.probeDetail(this, result);
             text(body, detail, 14, GREY);
             Button copy = button(body, getString(R.string.gpu_copy), null);
             copy.setOnClickListener(v -> {
@@ -771,23 +866,22 @@ public final class SetupActivity extends Activity {
                 copy.setText(R.string.phantom_copied);
             });
         }
-        if (gpu == Gpu.Probe.FAILED) {
-            View.OnClickListener retry = v -> {
-                gpu = null;
+        if (result == Gpu.Probe.FAILED) {
+            // Retry is its own command: it never stands in for Next or permits navigation.
+            button(body, getString(R.string.retry), v -> {
+                probes.retry(Device.current(this));
                 render();
-            };
-            if (allowed) button(body, getString(R.string.retry), retry);
-            else {
-                next.setText(R.string.retry);
-                next.setOnClickListener(retry);
-            }
+            });
         }
+        boolean appAction = false;
         if (blocked) {
             offerCancelDownload();
             offerCpu();
-            if (unsupported) next.setEnabled(false);
+            next.setEnabled(false);
         } else if (bootRefused() && Kernel.hasFirmware(this)) {
+            appAction = true;
             next.setText(words(getText(R.string.first_boot_start)));
+            next.setEnabled(true);
             next.setOnClickListener(v -> {
                 startActivity(new Intent(this, MainActivity.class));
                 finish();
@@ -795,6 +889,7 @@ public final class SetupActivity extends Activity {
             // The check runs without a display. Keep a way out if full boots keep failing.
             if (!allowed) offerCpu();
         }
+        renderCanAdvance = SetupRules.gpuCanAdvance(true, result.cpuRendering(), allowed, appAction);
     }
 
     private void background() {
@@ -878,6 +973,7 @@ public final class SetupActivity extends Activity {
                 break;
             }
         next.setEnabled(p != Setup.Phantom.ON);
+        renderCanAdvance = p != Setup.Phantom.ON;
     }
 
     /** What the firmware step looks like, other than its numbers: rebuilt when this changes. */
@@ -925,9 +1021,11 @@ public final class SetupActivity extends Activity {
         firmwareShape = firmwareShape();
         if (Kernel.hasFirmware(this)) {
             item(R.string.firmware_title, getString(R.string.firmware_installed), GREEN);
+            renderCanAdvance = true;
             return;
         }
         next.setEnabled(false);
+        renderCanAdvance = false;
         String total = Setup.bytes(FirmwareDownload.total(this));
         Device device = Device.current(this);
         text(body, getString(R.string.firmware_body, device.version, device.build, device.name, total, device.system), 16, WHITE);
@@ -1092,6 +1190,7 @@ public final class SetupActivity extends Activity {
             startActivity(new Intent(this, MainActivity.class));
             finish();
         });
+        renderCanAdvance = false;
     }
 
     // ---- views ----
