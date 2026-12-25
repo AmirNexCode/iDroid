@@ -49,15 +49,9 @@ final class AppButtonStyle {
         });
     }
 
-    private static void pill(Button button, Context context, int fill, int text, int stroke, int heightDp) {
-        pill(button, context, fill, text, stroke, heightDp, text);
-    }
-
-    private static void pill(Button button, Context context, int fill, int text, int stroke,
-                            int heightDp, int rippleInk) {
+    static RippleDrawable pillDrawable(Context context, int fill, int rippleInk, int stroke, int heightDp) {
         float density = context.getResources().getDisplayMetrics().density;
-        int height = Math.round(heightDp * density);
-        float radius = height / 2f;
+        float radius = Math.round(heightDp * density) / 2f;
         GradientDrawable shape = new GradientDrawable();
         shape.setColor(fill);
         shape.setCornerRadius(radius);
@@ -66,6 +60,17 @@ final class AppButtonStyle {
         mask.setColor(Color.WHITE);
         mask.setCornerRadius(radius);
         int rippleColor = (rippleInk & 0x00ffffff) | 0x33000000;
+        return new RippleDrawable(ColorStateList.valueOf(rippleColor), shape, mask);
+    }
+
+    private static void pill(Button button, Context context, int fill, int text, int stroke, int heightDp) {
+        pill(button, context, fill, text, stroke, heightDp, text);
+    }
+
+    private static void pill(Button button, Context context, int fill, int text, int stroke,
+                            int heightDp, int rippleInk) {
+        float density = context.getResources().getDisplayMetrics().density;
+        int height = Math.round(heightDp * density);
         button.setAllCaps(false);
         button.setGravity(Gravity.CENTER);
         button.setMinHeight(height);
@@ -80,7 +85,7 @@ final class AppButtonStyle {
             button.setTranslationZ(0f);
         }
         button.setTextColor(text);
-        button.setBackground(new RippleDrawable(ColorStateList.valueOf(rippleColor), shape, mask));
+        button.setBackground(pillDrawable(context, fill, rippleInk, stroke, heightDp));
         press(button);
     }
 }

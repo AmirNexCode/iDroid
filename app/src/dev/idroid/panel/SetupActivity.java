@@ -76,7 +76,8 @@ public final class SetupActivity extends Activity {
     /** A device chosen on the welcome step is being made the app's (Kernel.switchTo takes a moment). */
     private boolean switching;
     private boolean transitioning;
-    private final SetupStepQueue<Step> pendingSteps = new SetupStepQueue<>();
+    private final SetupStepQueue<Step> pendingSteps = new SetupStepQueue<>(
+            java.util.Arrays.asList(Step.values()), Step.WELCOME);
     /** 向导页同样使用粘性全屏；null 仅在 attach 前。 */
     private ImmersiveMode immersive;
     private int appliedThemeMode = ThemePrefs.SYSTEM;
@@ -106,7 +107,9 @@ public final class SetupActivity extends Activity {
 
         page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
-        stepLabel = text(page, "", 13, GREY);
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        stepLabel = text(content, "", 13, GREY);
         stepProgress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         stepProgress.setIndeterminate(false);
         stepProgress.setMax(100);
@@ -117,15 +120,16 @@ public final class SetupActivity extends Activity {
             LinearLayout.LayoutParams.MATCH_PARENT, dp(5));
         stepProgressParams.topMargin = dp(8);
         stepProgressParams.bottomMargin = dp(18);
-        page.addView(stepProgress, stepProgressParams);
-        title = text(page, "", 28, WHITE);
+        content.addView(stepProgress, stepProgressParams);
+        title = text(content, "", 28, WHITE);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setPadding(0, dp(4), 0, dp(16));
 
         scroll = new ScrollView(this);
         body = new LinearLayout(this);
         body.setOrientation(LinearLayout.VERTICAL);
-        scroll.addView(body);
+        content.addView(body);
+        scroll.addView(content);
         ui.column(body);
         page.addView(scroll, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
         root.addView(page, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
@@ -135,11 +139,7 @@ public final class SetupActivity extends Activity {
         bar.setPadding(0, dp(12), 0, 0);
         back = new Button(this);
         back.setText(R.string.back);
-        back.setOnClickListener(v -> {
-            java.util.List<Step> steps = steps();
-            int at = steps.indexOf(step);
-            if (at > 0) go(steps.get(at - 1));
-        });
+        back.setOnClickListener(v -> navigate(-1));
         flat(back);
         bar.addView(back);
         next = new Button(this);
@@ -163,6 +163,7 @@ public final class SetupActivity extends Activity {
         else if (Kernel.hasFirmware(this) && Setup.phantom(this) == Setup.Phantom.ON) step = Step.BACKGROUND;
         else if (bootRefused()) step = Step.GPU;
         else if (Setup.needsMacGuide(this)) step = Step.FIRST_BOOT;
+        pendingSteps.synchronize(step);
         UpdateCheck.onLaunch(this);  // a newer release on GitHub: offered in a dialog
     }
 
@@ -228,14 +229,24 @@ public final class SetupActivity extends Activity {
     };
 
     private void go(Step s) {
-        if (s == step) return;
+        Step destination = pendingSteps.request(s, transitioning);
+        if (destination == null) return;
+        startTransition(destination);
+    }
+
+    private void navigate(int direction) {
+        Step destination = pendingSteps.request(direction, transitioning);
+        if (destination == null) return;
+        firmwareNext = false;
+        if (transitioning) return;
+        startTransition(destination);
+    }
+
+    private void startTransition(Step s) {
         if (transitioning) {
-            pendingSteps.offer(s);
             return;
         }
         transitioning = true;
-        back.setEnabled(false);
-        next.setEnabled(false);
         boolean forward = steps().indexOf(s) > steps().indexOf(step);
         float distance = dp(28) * (forward ? -1 : 1);
         page.animate().cancel();
@@ -248,7 +259,7 @@ public final class SetupActivity extends Activity {
                     .withEndAction(() -> {
                         transitioning = false;
                         Step pending = pendingSteps.pollNext(step);
-                        if (pending != null) go(pending);
+                        if (pending != null) startTransition(pending);
                     }).start();
         }).start();
     }
@@ -267,6 +278,7 @@ public final class SetupActivity extends Activity {
             step = Step.GPU;
             firmwareNext = true;
         }
+        if (!transitioning) pendingSteps.synchronize(step);
         java.util.List<Step> steps = steps();
         int n = steps.indexOf(step), of = steps.size() - 1;
         stepLabel.setText(n <= 0 ? "" : getString(R.string.setup_step, n, of));
@@ -278,11 +290,7 @@ public final class SetupActivity extends Activity {
         back.setEnabled(!shownCleaning && !DownloadService.running());
         next.setText(R.string.next);
         next.setEnabled(!shownCleaning);
-        next.setOnClickListener(v -> {
-            java.util.List<Step> now = steps();
-            int at = now.indexOf(step);
-            if (at >= 0 && at + 1 < now.size()) go(now.get(at + 1));
-        });
+        next.setOnClickListener(v -> navigate(1));
         if (shownCleaning) {
             title.setText(words(getText(R.string.firmware_title)));
             text(body, getText(R.string.staging_working), 16, WHITE);
@@ -371,7 +379,7 @@ public final class SetupActivity extends Activity {
         back.setMinimumHeight(dp(64));
         back.setPadding(dp(12), dp(12), dp(12), dp(12));
         back.setBackgroundTintList(null);
-        back.setBackground(pill(ui.card, ui.accent, dp(64), ui.line));
+        back.setBackground(AppButtonStyle.pillDrawable(this, ui.card, ui.accent, ui.line, 64));
 
         next.setAllCaps(false);
         next.setSingleLine(false);
@@ -382,7 +390,8 @@ public final class SetupActivity extends Activity {
         next.setMinimumHeight(dp(welcome ? 72 : 64));
         next.setPadding(dp(16), dp(12), dp(16), dp(12));
         next.setBackgroundTintList(null);
-        next.setBackground(pill(ui.accent, ui.onAccent, dp(welcome ? 72 : 64), Color.TRANSPARENT));
+        next.setBackground(AppButtonStyle.pillDrawable(this, ui.accent, ui.onAccent,
+            Color.TRANSPARENT, welcome ? 72 : 64));
         if (welcome) {
             back.setVisibility(View.GONE);
             next.setLayoutParams(new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
@@ -398,19 +407,6 @@ public final class SetupActivity extends Activity {
             nextParams.leftMargin = dp(6);
             next.setLayoutParams(nextParams);
         }
-    }
-
-    private Drawable pill(int fill, int rippleText, int height, int stroke) {
-        float radius = height / 2f;
-        GradientDrawable shape = new GradientDrawable();
-        shape.setColor(fill);
-        shape.setCornerRadius(radius);
-        if (stroke != Color.TRANSPARENT) shape.setStroke(dp(1), stroke);
-        GradientDrawable mask = new GradientDrawable();
-        mask.setColor(Color.WHITE);
-        mask.setCornerRadius(radius);
-        int rippleColor = (rippleText & 0x00ffffff) | 0x33000000;
-        return new RippleDrawable(ColorStateList.valueOf(rippleColor), shape, mask);
     }
 
     // ---- the steps ----
@@ -700,6 +696,7 @@ public final class SetupActivity extends Activity {
         probing = true;
         final android.content.Context app = getApplicationContext();
         final Device asked = Device.current(this);
+        final long navigationRevision = pendingSteps.revision();
         new Thread(() -> {
             Gpu.Probe p = Gpu.probe(app);
             main.post(() -> {
@@ -707,7 +704,7 @@ public final class SetupActivity extends Activity {
                 gpuFor = asked;
                 probing = false;
                 if (!isFinishing() && !isDestroyed()
-                        && (step == Step.GPU || step == Step.FIRMWARE))
+                    && pendingSteps.mayRefresh(navigationRevision, step, transitioning))
                     render();
             });
         }, "gpu probe").start();
@@ -1165,7 +1162,7 @@ public final class SetupActivity extends Activity {
             button.setPadding(dp(16), dp(12), dp(16), dp(12));
             button.setTextColor(ui.accent);
             button.setBackgroundTintList(null);
-            button.setBackground(pill(ui.card, ui.accent, dp(56), ui.line));
+            button.setBackground(AppButtonStyle.pillDrawable(this, ui.card, ui.accent, ui.line, 56));
         }
         return button;
     }
