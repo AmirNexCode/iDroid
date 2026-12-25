@@ -148,7 +148,9 @@ final class Dialogs {
             textSecondary = ThemePrefs.textSecondary(context);
             line = ThemePrefs.line(context);
             Activity owner = activityOf(context);
-            styledButtons = owner != null && !(owner instanceof SettingsActivity);
+            // Keep the restyled modal buttons scoped to onboarding; other screens keep their
+            // existing dialogs unchanged.
+            styledButtons = owner instanceof SetupActivity;
             requestWindowFeature(Window.FEATURE_NO_TITLE);
             setCancelable(b.cancelable);
             if (b.cancelListener != null) setOnCancelListener(b.cancelListener);
