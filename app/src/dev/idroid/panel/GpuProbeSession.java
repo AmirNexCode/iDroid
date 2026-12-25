@@ -127,6 +127,16 @@ final class GpuProbeSession<D, R> {
         if (active != null && active.device.equals(device)) cancelActive();
     }
 
+    /**
+     * Drops every cached or in-flight verdict after a global policy change (such as CPU
+     * rendering consent), so each device is checked against the new policy on its next visit.
+     */
+    void invalidateAll() {
+        if (closed) return;
+        results.clear();
+        if (active != null) cancelActive();
+    }
+
     /** Cancels any active probe and makes all later callbacks inert. */
     void close() {
         if (closed) return;

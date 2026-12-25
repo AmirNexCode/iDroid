@@ -29,7 +29,6 @@ import android.os.Looper;
 import android.provider.Settings;
 import android.util.TypedValue;
 import android.view.Gravity;
-import android.view.MotionEvent;
 import android.view.View;
 import android.widget.Button;
 import android.widget.LinearLayout;
@@ -155,8 +154,8 @@ public final class SetupActivity extends Activity {
         next = new Button(this);
         primary(next);
         bar.addView(next);
-        pressAnimation(back);
-        pressAnimation(next);
+        AppButtonStyle.press(back);
+        AppButtonStyle.press(next);
         root.addView(bar);
         setContentView(root);
         // 下载 / 初始化向导也隐藏状态栏与导航栏；root 自身的内边距会叠加刘海安全区。
@@ -306,13 +305,13 @@ public final class SetupActivity extends Activity {
         // No firmware is fetched for a device iOS would not start on: a guide opened at the
         // firmware's step (Settings, after a system is deleted) has the GPU answer first,
         // and comes back here where it can draw.
-        if (current == Step.FIRMWARE && !shownCleaning && !running
-                && !Kernel.hasFirmware(this) && !cpuAllowed()
-                && !Boolean.FALSE.equals(cpuRendering())) {
+        if (current == Step.FIRMWARE && SetupRules.firmwareNeedsGpu(
+                shownCleaning, running, Kernel.hasFirmware(this), cpuAllowed(), cpuRendering())) {
             firmwareNext = true;
             redirect = Step.GPU;
         }
-        if (redirect != null && redirect != current) {
+        boolean redirectPending = redirect != null && redirect != current;
+        if (redirectPending) {
             if (!navigation.isTransitioning()) {
                 // Start the transition before drawing the page being left, so a redirect
                 // (FIRMWARE -> GPU on first render) does not flash the wrong page.
@@ -322,6 +321,7 @@ public final class SetupActivity extends Activity {
                     return;
                 }
                 // A forward redirect never bypasses a page whose check blocks Next.
+                redirectPending = false;
             } else {
                 pendingRedirect = redirect;
             }
@@ -343,6 +343,15 @@ public final class SetupActivity extends Activity {
             title.setText(words(getText(R.string.firmware_title)));
             text(body, getText(R.string.staging_working), 16, WHITE);
             ui.progress(body, dp(12)).setIndeterminate(true);
+        } else if (redirectPending && current == Step.FIRMWARE) {
+            // The required GPU redirect is queued behind the fade-in: show an inert loading
+            // state instead of exposing firmware actions while this page is on screen.
+            title.setText(words(getText(R.string.gpu_title)));
+            ProgressBar spinner = new ProgressBar(this);
+            spinner.setIndeterminateTintList(ColorStateList.valueOf(GREEN));
+            body.addView(spinner, wrap(dp(16)));
+            text(body, getString(R.string.gpu_checking), 15, GREY);
+            next.setEnabled(false);
         } else switch (current) {
             case WELCOME: welcome(); break;
             case DEVICE: device(); break;
@@ -463,25 +472,6 @@ public final class SetupActivity extends Activity {
         mask.setCornerRadius(radius);
         int rippleColor = (rippleText & 0x00ffffff) | 0x33000000;
         return new RippleDrawable(ColorStateList.valueOf(rippleColor), shape, mask);
-    }
-
-    private void pressAnimation(View view) {
-        if (view instanceof Button && !ThemePrefs.isDark(view.getContext())) {
-            ((Button) view).setStateListAnimator(null);
-            view.setElevation(0f);
-            view.setTranslationZ(0f);
-        }
-        view.setOnTouchListener((v, event) -> {
-            int action = event.getActionMasked();
-            if (action == MotionEvent.ACTION_DOWN) {
-                v.animate().cancel();
-                v.animate().scaleX(0.96f).scaleY(0.96f).setDuration(80).start();
-            } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
-                v.animate().cancel();
-                v.animate().scaleX(1f).scaleY(1f).setDuration(110).start();
-            }
-            return false;
-        });
     }
 
     // ---- the steps ----
@@ -744,7 +734,9 @@ public final class SetupActivity extends Activity {
                         finish();
                         return;
                     }
-                    probes.invalidate(Device.current(this));  // asked again: a host for the wallpapers alone now counts
+                    // CPU rendering is an app-wide preference: earlier verdicts for other
+                    // devices may allow more services now and must be checked again.
+                    probes.invalidateAll();
                     render();
                 })
                 .show();
@@ -1247,11 +1239,11 @@ public final class SetupActivity extends Activity {
 
     private Button button(LinearLayout parent, String label, View.OnClickListener click) {
         Button button = ui.button(parent, label, click);
-        pressAnimation(button);
+        AppButtonStyle.press(button);
         if (parent == body) {
             LinearLayout.LayoutParams params = (LinearLayout.LayoutParams) button.getLayoutParams();
             params.width = LinearLayout.LayoutParams.MATCH_PARENT;
-            params.height = dp(56);
+            params.height = LinearLayout.LayoutParams.WRAP_CONTENT;
             params.topMargin = dp(10);
             params.rightMargin = 0;
             button.setLayoutParams(params);
@@ -1259,9 +1251,10 @@ public final class SetupActivity extends Activity {
             button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
             button.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
             button.setGravity(Gravity.CENTER);
-            button.setMaxLines(2);
             button.setMinWidth(0);
-            button.setPadding(dp(16), 0, dp(16), 0);
+            button.setMinHeight(dp(56));
+            button.setMinimumHeight(dp(56));
+            button.setPadding(dp(16), dp(12), dp(16), dp(12));
             button.setTextColor(ui.accent);
             button.setBackgroundTintList(null);
             button.setBackground(pill(ui.card, ui.accent, dp(56), ui.line));

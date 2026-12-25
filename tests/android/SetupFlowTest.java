@@ -36,6 +36,7 @@ public final class SetupFlowTest {
         staleCallbackAfterTimeoutAndRetryIsIgnored();
         exceptionMapsToRetryableFailureNotStuckSpinner();
         failedRequiredCheckCannotBeBypassedByAlternativePath();
+        restoredBackgroundDoesNotExposeFirmwareBeforeGpuCheck();
     }
 
     /** 1: GPU probe starts -> Back -> completion while away -> return shows cached answer. */
@@ -380,6 +381,33 @@ public final class SetupFlowTest {
                 "firmware not reachable after pass");
     }
 
+    /** Restoring at BACKGROUND with no cached GPU verdict must not expose firmware actions. */
+    private static void restoredBackgroundDoesNotExposeFirmwareBeforeGpuCheck() {
+        Harness h = new Harness(Step.BACKGROUND);
+        h.firmwareInstalled = false;
+        check(h.visible == Step.BACKGROUND && h.progress == 60, "background restore");
+        check(!h.firmwareActionsVisible, "firmware actions on background");
+
+        h.goTo(Step.FIRMWARE);
+        check("out".equals(h.phase), "firmware transition did not start");
+        h.fadeOutDone();
+        check(h.visible == Step.FIRMWARE && h.progress == 80, "firmware midpoint");
+        check(!h.firmwareActionsVisible && !h.nextEnabled,
+                "firmware actions exposed while GPU redirect is queued");
+        check(h.exec.tasks.isEmpty(), "GPU probe started before redirect settled");
+
+        h.fadeInDone();
+        check("out".equals(h.phase) && h.visible == Step.FIRMWARE && h.progress == 80,
+                "GPU redirect did not start after firmware fade-in");
+        check(!h.firmwareActionsVisible, "firmware actions returned during redirect");
+        h.fadeOutDone();
+        check(h.visible == Step.GPU && h.progress == 40, "GPU page not reached");
+        check(h.exec.tasks.size() == 1 && h.session.isProbing(PHONE), "GPU check not running");
+        check(!h.firmwareActionsVisible && !h.nextEnabled, "GPU check controls");
+        h.fadeInDone();
+        check(h.phase.equals("idle") && h.visible == Step.GPU, "GPU redirect did not settle");
+    }
+
     private static void check(boolean condition, String message) {
         if (!condition) throw new AssertionError(message);
     }
@@ -394,14 +422,17 @@ public final class SetupFlowTest {
         boolean devicePass = true;
         boolean backgroundPass = true;
         boolean firmwareReady = true;
+        boolean firmwareInstalled = true;
         boolean cpuAllowed = false;
 
         Step visible;
         int progress;
         boolean nextEnabled;
         boolean retryVisible;
+        boolean firmwareActionsVisible;
         boolean deferredProbeRefresh;
         int renderCount;
+        Step pendingRedirect;
 
         String phase = "idle"; // "out" (110 ms fade-out), "in" (190 ms fade-in)
         Step transitionTo;
@@ -424,9 +455,30 @@ public final class SetupFlowTest {
         void render() {
             renderCount++;
             Step current = nav.current();
+            pendingRedirect = null;
+            Step redirect = null;
+            if (current == Step.FIRMWARE && SetupRules.firmwareNeedsGpu(
+                    false, false, firmwareInstalled, cpuAllowed, gpuCpuRendering())) {
+                redirect = Step.GPU;
+            }
+            boolean redirectPending = redirect != null && redirect != current;
+            if (redirectPending) {
+                if (!nav.isTransitioning()) {
+                    Step destination = nav.goTo(redirect);
+                    if (destination != null) {
+                        begin(destination);
+                        return;
+                    }
+                    redirectPending = false;
+                } else {
+                    pendingRedirect = redirect;
+                }
+            }
+
             boolean canAdvance;
             boolean retry = false;
             boolean next;
+            firmwareActionsVisible = false;
             switch (current) {
                 case WELCOME:
                     canAdvance = true;
@@ -453,8 +505,14 @@ public final class SetupFlowTest {
                     next = backgroundPass;
                     break;
                 case FIRMWARE:
-                    canAdvance = firmwareReady;
-                    next = firmwareReady;
+                    if (redirectPending) {
+                        canAdvance = false;
+                        next = false;
+                    } else {
+                        firmwareActionsVisible = true;
+                        canAdvance = firmwareReady;
+                        next = firmwareReady;
+                    }
                     break;
                 case FIRST_BOOT:
                     canAdvance = false;
@@ -468,6 +526,17 @@ public final class SetupFlowTest {
             nextEnabled = next;
             retryVisible = retry;
             nav.pageRendered(current, canAdvance);
+            Step queuedRedirect = pendingRedirect;
+            pendingRedirect = null;
+            if (queuedRedirect != null && queuedRedirect != current) {
+                Step destination = nav.goTo(queuedRedirect);
+                if (destination != null) begin(destination);
+            }
+        }
+
+        private Boolean gpuCpuRendering() {
+            Verdict result = session.result(PHONE);
+            return result == null ? null : result.cpuRendering;
         }
 
         void probeFinished(String device) {

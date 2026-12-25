@@ -325,8 +325,10 @@ final class Dialogs {
             button.setGravity(Gravity.CENTER);
             button.setStateListAnimator(null);
             if (styledButtons) AppButtonStyle.dialogButton(button, context, primary);
-            else button.setBackground(buttonBackground(accent));
-            button.setTextColor(accent);
+            else {
+                button.setBackground(buttonBackground(accent));
+                button.setTextColor(accent);
+            }
             button.setOnClickListener(v -> {
                 if (isShowing()) dismiss();
                 if (spec.listener != null) spec.listener.onClick(Modal.this, which);

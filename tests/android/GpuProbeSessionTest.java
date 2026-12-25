@@ -20,6 +20,7 @@ public final class GpuProbeSessionTest {
         retryAfterFailureStartsFreshProbe();
         deviceChangeSupersedesOldProbe();
         invalidateDropsCacheAndAllowsFreshProbe();
+        consentInvalidationClearsAllCachedDeviceVerdicts();
         cachedResultCancelsUnrelatedActiveProbe();
         closeCancelsAndIgnoresLateCallbacks();
     }
@@ -195,6 +196,43 @@ public final class GpuProbeSessionTest {
         if (f.session.result("phone") != null) throw new AssertionError("cache not cleared");
         f.session.ensure("phone");
         if (f.exec.tasks.size() != 3) throw new AssertionError("invalidated cache did not probe again");
+    }
+
+    private static void consentInvalidationClearsAllCachedDeviceVerdicts() {
+        Fixture f = new Fixture();
+        f.session.ensure("phone");
+        f.exec.probeResponse = FAILED;
+        f.exec.run(0);
+        f.scheduler.runPosted();
+        f.session.ensure("pad");
+        f.exec.probeResponse = FAILED;
+        f.exec.run(1);
+        f.scheduler.runPosted();
+        if (!FAILED.equals(f.session.result("phone")) || !FAILED.equals(f.session.result("pad")))
+            throw new AssertionError("verdicts not cached");
+
+        // CPU consent is app-wide; an unrelated in-flight probe must also be superseded.
+        f.session.ensure("watch");
+        if (f.exec.tasks.size() != 3 || !f.session.isProbing("watch"))
+            throw new AssertionError("third device probe not active");
+        f.session.invalidateAll();
+        if (f.exec.cancelCount != 1) throw new AssertionError("active probe not cancelled");
+        if (f.session.result("phone") != null || f.session.result("pad") != null
+                || f.session.result("watch") != null)
+            throw new AssertionError("cached verdicts survived consent change");
+        if (f.session.isProbing("watch")) throw new AssertionError("active probe survived consent change");
+
+        f.exec.probeResponse = FAILED;
+        f.exec.run(2);
+        f.scheduler.runPosted();
+        if (f.session.result("watch") != null) throw new AssertionError("cancelled result cached");
+        f.session.ensure("phone");
+        if (f.exec.tasks.size() != 4 || !f.session.isProbing("phone"))
+            throw new AssertionError("phone not re-probed after consent change");
+        f.exec.probeResponse = "YES";
+        f.exec.run(3);
+        f.scheduler.runPosted();
+        if (!"YES".equals(f.session.result("phone"))) throw new AssertionError("new verdict lost");
     }
 
     private static void cachedResultCancelsUnrelatedActiveProbe() {

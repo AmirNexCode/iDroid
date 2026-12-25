@@ -6,6 +6,7 @@ public final class SetupRulesTest {
     public static void main(String[] args) {
         gpuBlockMatrix();
         gpuAdvanceMatrix();
+        firmwareGpuRedirectMatrix();
         progressPercentages();
     }
 
@@ -28,6 +29,18 @@ public final class SetupRulesTest {
         // Working GPU allows Next, unless the button is repurposed as the app's Start action.
         check(SetupRules.gpuCanAdvance(true, false, false, false), "working GPU blocked");
         check(!SetupRules.gpuCanAdvance(true, false, false, true), "Start action used as Next");
+    }
+
+    private static void firmwareGpuRedirectMatrix() {
+        // Already cleaning, downloading, installed, or explicitly CPU-allowed: no GPU handoff.
+        check(!SetupRules.firmwareNeedsGpu(true, false, false, false, null), "cleaning redirected");
+        check(!SetupRules.firmwareNeedsGpu(false, true, false, false, null), "running redirected");
+        check(!SetupRules.firmwareNeedsGpu(false, false, true, false, null), "installed redirected");
+        check(!SetupRules.firmwareNeedsGpu(false, false, false, true, null), "consent redirected");
+        // A working GPU verdict permits firmware actions; missing or blocked verdicts do not.
+        check(!SetupRules.firmwareNeedsGpu(false, false, false, false, false), "working GPU redirected");
+        check(SetupRules.firmwareNeedsGpu(false, false, false, false, null), "missing verdict allowed firmware");
+        check(SetupRules.firmwareNeedsGpu(false, false, false, false, true), "blocked verdict allowed firmware");
     }
 
     private static void progressPercentages() {

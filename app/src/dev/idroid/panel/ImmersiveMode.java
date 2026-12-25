@@ -15,11 +15,10 @@ import android.view.WindowManager;
 /**
  * 初始化 / 固件下载向导等页面的粘性全屏。
  *
- * <p>Setup hides the status bar but keeps Android's navigation bar visible. The scrollable guide
- * adds cutout and system-bar safe areas to its content padding, so its title and footer controls
- * stay clear of the camera cutout and navigation buttons. A status bar revealed by an edge swipe
- * is hidden again after {@link #REHIDE_DELAY_MS}; the IME is never interrupted. MainActivity
- * controls guest iOS immersive mode independently.
+ * <p>行为与 {@link MainActivity} 的沉浸实现保持一致：隐藏状态栏与导航栏，内容延伸到刘海区域；
+ * 从边缘滑动只会短暂唤出系统栏，延迟 {@link #REHIDE_DELAY_MS} 后重新隐藏；输入法可见时不抢
+ * 系统栏，避免影响填写。与画面页不同，向导是可滚动表单，因此额外把刘海 / 系统栏安全区作为
+ * 内边距叠加到内容容器上，避免标题和底部按钮贴进挖孔或手势区域。
  *
  * <p>这只是显示层沉浸：Android 仍保留边缘滑动的临时逃生手势，顶部下滑可短暂打开通知栏；
  * 要彻底禁用系统手势和通知栏需要 Device Owner 的 Lock Task 模式。
@@ -58,9 +57,10 @@ final class ImmersiveMode {
     private void install() {
         if (Build.VERSION.SDK_INT >= 30) {
             decor.setOnApplyWindowInsetsListener((v, insets) -> {
-                boolean statusBarVisible = insets.isVisible(WindowInsets.Type.statusBars());
+                boolean barsVisible = insets.isVisible(WindowInsets.Type.statusBars())
+                        || insets.isVisible(WindowInsets.Type.navigationBars());
                 if (activity.hasWindowFocus() && !activity.isInMultiWindowMode()
-                    && !insets.isVisible(WindowInsets.Type.ime()) && statusBarVisible) {
+                        && !insets.isVisible(WindowInsets.Type.ime()) && barsVisible) {
                     v.removeCallbacks(rehide);
                     v.postDelayed(rehide, REHIDE_DELAY_MS);
                 } else {
@@ -73,7 +73,9 @@ final class ImmersiveMode {
         content.setOnApplyWindowInsetsListener((v, insets) -> {
             int left, top, right, bottom;
             if (Build.VERSION.SDK_INT >= 30) {
-                // Keep a stable inset for the always-visible navigation bar and display cutout.
+                // 沉浸模式下普通 getInsets(navigationBars()) 会因为导航栏隐藏而返回 0。
+                // BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE 瞬时唤出三键栏时内容不会重新布局，
+                // 底部按钮就可能被遮住；忽略可见性，始终为导航栏保留稳定空间。
                 Insets navigation = insets.getInsetsIgnoringVisibility(
                         WindowInsets.Type.navigationBars());
                 Insets cutout = insets.getInsets(WindowInsets.Type.displayCutout());
@@ -82,7 +84,8 @@ final class ImmersiveMode {
                 right = Math.max(navigation.right, cutout.right);
                 bottom = Math.max(navigation.bottom, cutout.bottom);
             } else {
-                // Stable insets preserve the navigation-button area; merge cutout and gesture insets.
+                // API 29 及以下使用 stable insets：系统栏隐藏时它们仍描述稳定占位。
+                // 与 QuickButton 一致，再合并刘海安全区和左右边缘手势热区。
                 left = insets.getStableInsetLeft();
                 top = insets.getStableInsetTop();
                 right = insets.getStableInsetRight();
@@ -109,7 +112,7 @@ final class ImmersiveMode {
         content.requestApplyInsets();
     }
 
-    /** Hide only the status bar and preserve navigation space; safe to reapply on resume/focus. */
+    /** 隐藏系统栏并允许内容绘制到刘海区；可在 onResume / 窗口重新获得焦点时重复调用。 */
     void apply() {
         if (activity.isFinishing()) return;
         Window window = activity.getWindow();
@@ -120,13 +123,15 @@ final class ImmersiveMode {
             if (controller != null) {
                 controller.setSystemBarsBehavior(
                         WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
-                controller.hide(WindowInsets.Type.statusBars());
-                controller.show(WindowInsets.Type.navigationBars());
+                controller.hide(WindowInsets.Type.systemBars());
             }
         } else {
             window.getDecorView().setSystemUiVisibility(
-                    View.SYSTEM_UI_FLAG_FULLSCREEN
+                    View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                            | View.SYSTEM_UI_FLAG_FULLSCREEN
+                            | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
                             | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                            | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
                             | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN);
         }
 

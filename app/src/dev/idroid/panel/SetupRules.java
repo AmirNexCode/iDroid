@@ -20,6 +20,16 @@ final class SetupRules {
         return resultKnown && !appAction && !gpuBlocked(cpuRendering, cpuAllowed);
     }
 
+    /**
+     * Whether the firmware step must redirect to the GPU step before showing firmware
+     * actions. A missing verdict (null) still requires the check.
+     */
+    static boolean firmwareNeedsGpu(boolean cleaning, boolean running, boolean installed,
+                                    boolean cpuAllowed, Boolean cpuRendering) {
+        return !cleaning && !running && !installed && !cpuAllowed
+                && !Boolean.FALSE.equals(cpuRendering);
+    }
+
     /** The progress bar's percentage for a zero-based step index, 0 at the first step. */
     static int progressPercent(int index, int count) {
         int last = count - 1;
