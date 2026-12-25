@@ -10,11 +10,13 @@ public final class SetupStepQueueTest {
         probeDuringFadeOutRefreshesAfterSettling();
         backBeforeProbeCompletionDoesNotRedirect();
         returningToGpuKeepsOutstandingProbeUseful();
+        completedProbeOnDeviceRefreshesAfterReturningToGpu();
         probeAfterLeavingGpuDoesNotRedirect();
         doubleStartRendersDeviceBeforeConsumingQueuedNext();
         disabledDeviceCheckBlocksQueuedNext();
         requiredGpuRestrictionBlocksQueuedNext();
         enabledGpuCommandDoesNotPermitNavigation();
+        failedGpuRetryAfterBackRejectsRapidForwardTaps();
         requiredBackgroundRestrictionBlocksQueuedNext();
         automaticForwardDestinationChecksIntermediateSteps();
         backCancelsAutomaticForwardContinuation();
@@ -72,6 +74,24 @@ public final class SetupStepQueueTest {
             throw new AssertionError("outstanding GPU probe did not refresh after returning to GPU");
     }
 
+    private static void completedProbeOnDeviceRefreshesAfterReturningToGpu() {
+        SetupStepQueue<String> navigation = navigation("gpu", true);
+        if (!"device".equals(navigation.request(-1)))
+            throw new AssertionError("Back did not leave GPU");
+        navigation.pageRendered("device", true);
+        if (navigation.completeTransition() != null)
+            throw new AssertionError("unexpected navigation after Back settled");
+        if (navigation.probeCompleted("gpu"))
+            throw new AssertionError("probe result refreshed while Device was current");
+        if (navigation.takeDeferredProbeRefresh())
+            throw new AssertionError("GPU result was consumed while Device was current");
+        if (!"gpu".equals(navigation.request(1)))
+            throw new AssertionError("Next did not return to GPU");
+        navigation.pageRendered("gpu", false);
+        if (navigation.completeTransition() != null || !navigation.takeDeferredProbeRefresh())
+            throw new AssertionError("completed probe result was lost after returning to GPU");
+    }
+
     private static void probeAfterLeavingGpuDoesNotRedirect() {
         SetupStepQueue<String> navigation = navigation("gpu", true);
         navigation.request(-1);
@@ -126,9 +146,27 @@ public final class SetupStepQueueTest {
         SetupStepQueue<String> navigation = navigation("device", true);
         navigation.request(1);
         navigation.request(1);
-        navigation.pageRendered("gpu", false);
+        navigation.pageRendered("gpu", true, false);
         if (navigation.completeTransition() != null)
             throw new AssertionError("enabled GPU retry command was treated as forward navigation permission");
+    }
+
+    private static void failedGpuRetryAfterBackRejectsRapidForwardTaps() {
+        SetupStepQueue<String> navigation = navigation("gpu", false);
+        if (!"device".equals(navigation.request(-1)))
+            throw new AssertionError("Back did not leave the failed GPU page");
+        navigation.pageRendered("device", true);
+        if (navigation.completeTransition() != null)
+            throw new AssertionError("unexpected navigation after Device settled");
+        if (!"gpu".equals(navigation.request(1)))
+            throw new AssertionError("Next did not return to GPU");
+        navigation.request(1);
+        navigation.request(1);
+        navigation.pageRendered("gpu", true, false);
+        if (navigation.completeTransition() != null)
+            throw new AssertionError("queued Next taps bypassed the failed GPU check's Retry action");
+        if (!"gpu".equals(navigation.current()))
+            throw new AssertionError("navigation did not stop on GPU Retry");
     }
 
     private static void requiredBackgroundRestrictionBlocksQueuedNext() {

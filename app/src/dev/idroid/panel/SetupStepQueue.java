@@ -67,6 +67,10 @@ final class SetupStepQueue<T> {
         this.canAdvance = canAdvance;
     }
 
+    void pageRendered(T step, boolean actionEnabled, boolean actionAdvancesSetup) {
+        pageRendered(step, actionEnabled && actionAdvancesSetup);
+    }
+
     boolean probeCompleted(T probedStep) {
         if (transitioning || !current.equals(probedStep)) {
             probeRefreshStep = probedStep;
@@ -77,10 +81,9 @@ final class SetupStepQueue<T> {
     }
 
     boolean takeDeferredProbeRefresh() {
-        if (transitioning || probeRefreshStep == null) return false;
-        boolean refresh = current.equals(probeRefreshStep);
+        if (transitioning || probeRefreshStep == null || !current.equals(probeRefreshStep)) return false;
         probeRefreshStep = null;
-        return refresh;
+        return true;
     }
 
     T completeTransition() {

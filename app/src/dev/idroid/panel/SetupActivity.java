@@ -300,7 +300,7 @@ public final class SetupActivity extends Activity {
         }
         styleNavigationButtons(step == Step.WELCOME && !shownCleaning);
         next.setAlpha(next.isEnabled() ? 1 : 0.4f);
-        pendingSteps.pageRendered(step, next.isEnabled() && nextAdvancesSetup);
+        pendingSteps.pageRendered(step, next.isEnabled(), nextAdvancesSetup);
     }
 
     private Drawable stepProgressDrawable() {
@@ -737,7 +737,7 @@ public final class SetupActivity extends Activity {
         boolean blocked = gpu.cpuRendering() && !allowed;
         if (firmwareNext && !blocked) {
             firmwareNext = false;
-            pendingSteps.pageRendered(step, next.isEnabled() && nextAdvancesSetup);
+            pendingSteps.pageRendered(step, next.isEnabled(), nextAdvancesSetup);
             go(Step.FIRMWARE);
             return;
         }
