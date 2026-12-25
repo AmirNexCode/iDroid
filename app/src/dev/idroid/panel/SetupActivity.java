@@ -62,6 +62,7 @@ public final class SetupActivity extends Activity {
     private LinearLayout page, body;
     private ScrollView scroll;
     private Button back, next;
+    private boolean nextAdvancesSetup;
 
     // A new guide after a failed boot must not reuse an earlier guide's verdict.
     private Gpu.Probe gpu;
@@ -75,7 +76,6 @@ public final class SetupActivity extends Activity {
     private boolean shownCleaning, shownStaging;
     /** A device chosen on the welcome step is being made the app's (Kernel.switchTo takes a moment). */
     private boolean switching;
-    private boolean transitioning;
     private final SetupStepQueue<Step> pendingSteps = new SetupStepQueue<>(
             java.util.Arrays.asList(Step.values()), Step.WELCOME);
     /** 向导页同样使用粘性全屏；null 仅在 attach 前。 */
@@ -229,24 +229,19 @@ public final class SetupActivity extends Activity {
     };
 
     private void go(Step s) {
-        Step destination = pendingSteps.request(s, transitioning);
+        Step destination = pendingSteps.request(s);
         if (destination == null) return;
         startTransition(destination);
     }
 
     private void navigate(int direction) {
-        Step destination = pendingSteps.request(direction, transitioning);
-        if (destination == null) return;
         firmwareNext = false;
-        if (transitioning) return;
+        Step destination = pendingSteps.request(direction);
+        if (destination == null) return;
         startTransition(destination);
     }
 
     private void startTransition(Step s) {
-        if (transitioning) {
-            return;
-        }
-        transitioning = true;
         boolean forward = steps().indexOf(s) > steps().indexOf(step);
         float distance = dp(28) * (forward ? -1 : 1);
         page.animate().cancel();
@@ -257,9 +252,9 @@ public final class SetupActivity extends Activity {
             page.setTranslationX(-distance);
             page.animate().alpha(1f).translationX(0f).setDuration(190)
                     .withEndAction(() -> {
-                        transitioning = false;
-                        Step pending = pendingSteps.pollNext(step, next.isEnabled());
+                        Step pending = pendingSteps.completeTransition();
                         if (pending != null) startTransition(pending);
+                        else if (pendingSteps.takeDeferredProbeRefresh()) render();
                     }).start();
         }).start();
     }
@@ -278,7 +273,6 @@ public final class SetupActivity extends Activity {
             step = Step.GPU;
             firmwareNext = true;
         }
-        if (!transitioning) pendingSteps.synchronize(step);
         java.util.List<Step> steps = steps();
         int n = steps.indexOf(step), of = steps.size() - 1;
         stepLabel.setText(n <= 0 ? "" : getString(R.string.setup_step, n, of));
@@ -291,6 +285,7 @@ public final class SetupActivity extends Activity {
         next.setText(R.string.next);
         next.setEnabled(!shownCleaning);
         next.setOnClickListener(v -> navigate(1));
+        nextAdvancesSetup = true;
         if (shownCleaning) {
             title.setText(words(getText(R.string.firmware_title)));
             text(body, getText(R.string.staging_working), 16, WHITE);
@@ -305,6 +300,7 @@ public final class SetupActivity extends Activity {
         }
         styleNavigationButtons(step == Step.WELCOME && !shownCleaning);
         next.setAlpha(next.isEnabled() ? 1 : 0.4f);
+        pendingSteps.pageRendered(step, next.isEnabled() && nextAdvancesSetup);
     }
 
     private Drawable stepProgressDrawable() {
@@ -697,7 +693,6 @@ public final class SetupActivity extends Activity {
         final android.content.Context app = getApplicationContext();
         final Device asked = Device.current(this);
         final Step probedStep = step;
-        final long navigationRevision = pendingSteps.revision();
         new Thread(() -> {
             Gpu.Probe p = Gpu.probe(app);
             main.post(() -> {
@@ -705,7 +700,7 @@ public final class SetupActivity extends Activity {
                 gpuFor = asked;
                 probing = false;
                 if (!isFinishing() && !isDestroyed()
-                    && pendingSteps.mayRefresh(navigationRevision, probedStep, step))
+                    && pendingSteps.probeCompleted(probedStep))
                     render();
             });
         }, "gpu probe").start();
@@ -742,6 +737,7 @@ public final class SetupActivity extends Activity {
         boolean blocked = gpu.cpuRendering() && !allowed;
         if (firmwareNext && !blocked) {
             firmwareNext = false;
+            pendingSteps.pageRendered(step, next.isEnabled() && nextAdvancesSetup);
             go(Step.FIRMWARE);
             return;
         }
@@ -775,6 +771,7 @@ public final class SetupActivity extends Activity {
             if (allowed) button(body, getString(R.string.retry), retry);
             else {
                 next.setText(R.string.retry);
+                nextAdvancesSetup = false;
                 next.setOnClickListener(retry);
             }
         }
@@ -784,6 +781,7 @@ public final class SetupActivity extends Activity {
             if (unsupported) next.setEnabled(false);
         } else if (bootRefused() && Kernel.hasFirmware(this)) {
             next.setText(words(getText(R.string.first_boot_start)));
+            nextAdvancesSetup = false;
             next.setOnClickListener(v -> {
                 startActivity(new Intent(this, MainActivity.class));
                 finish();

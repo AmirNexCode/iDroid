@@ -8,69 +8,95 @@ import java.util.List;
 /** Navigation requests received while a setup page transition is running. */
 final class SetupStepQueue<T> {
     private final List<T> steps;
-    private final ArrayDeque<T> pending = new ArrayDeque<>();
-    private T intended;
-    private long revision;
+    private final ArrayDeque<Action> pending = new ArrayDeque<>();
+    private T current;
+    private T probeRefreshStep;
+    private boolean transitioning;
+    private boolean canAdvance;
+
+    private final class Action {
+        final int direction;
+        final T destination;
+
+        Action(int direction, T destination) {
+            this.direction = direction;
+            this.destination = destination;
+        }
+    }
 
     SetupStepQueue(List<T> steps, T initial) {
         this.steps = steps;
-        intended = initial;
+        current = initial;
     }
 
-    T request(int direction, boolean transitioning) {
-        int index = steps.indexOf(intended);
-        int destination = Math.max(0, Math.min(steps.size() - 1, index + direction));
-        if (destination == index) return null;
-        return request(steps.get(destination), transitioning);
+    T request(int direction) {
+        if (direction == 0) return null;
+        pending.removeIf(action -> action.destination != null);
+        return request(new Action(direction, null));
     }
 
-    T request(T step, boolean transitioning) {
+    T request(T step) {
         if (steps.indexOf(step) < 0) throw new IllegalArgumentException("Unknown setup step");
-        if (step.equals(intended)) return null;
-        intended = step;
-        revision++;
+        return request(new Action(0, step));
+    }
+
+    private T request(Action action) {
         if (transitioning) {
-            offer(step);
+            pending.addLast(action);
             return null;
         }
-        return step;
+        return begin(action);
     }
 
-    T intended() {
-        return intended;
-    }
-
-    long revision() {
-        return revision;
-    }
-
-    boolean mayRefresh(long requestRevision, T probedStep, T rendered) {
-        return requestRevision == revision && probedStep.equals(rendered);
-    }
-
-    void synchronize(T current) {
-        if (pending.isEmpty() && !current.equals(intended)) {
-            intended = current;
-            revision++;
+    private T begin(Action action) {
+        int index = steps.indexOf(current);
+        int destination = action.destination == null
+                ? Math.max(0, Math.min(steps.size() - 1, index + action.direction))
+                : steps.indexOf(action.destination);
+        if (destination == index || destination > index && !canAdvance) return null;
+        if (destination > index + 1) {
+            pending.addFirst(new Action(0, action.destination));
+            destination = index + 1;
         }
+        transitioning = true;
+        return steps.get(destination);
     }
 
-    private void offer(T step) {
-        if (pending.isEmpty() || !pending.peekLast().equals(step)) pending.addLast(step);
+    void pageRendered(T step, boolean canAdvance) {
+        current = step;
+        this.canAdvance = canAdvance;
     }
 
-    T pollNext(T current, boolean canAdvance) {
-        int currentIndex = steps.indexOf(current);
-        T step;
-        while ((step = pending.pollFirst()) != null) {
-            if (steps.indexOf(step) > currentIndex && !canAdvance) {
-                pending.clear();
-                intended = current;
-                return null;
-            }
-            if (!step.equals(current)) return step;
+    boolean probeCompleted(T probedStep) {
+        if (transitioning || !current.equals(probedStep)) {
+            probeRefreshStep = probedStep;
+            return false;
         }
-        intended = current;
+        probeRefreshStep = null;
+        return true;
+    }
+
+    boolean takeDeferredProbeRefresh() {
+        if (transitioning || probeRefreshStep == null) return false;
+        boolean refresh = current.equals(probeRefreshStep);
+        probeRefreshStep = null;
+        return refresh;
+    }
+
+    T completeTransition() {
+        transitioning = false;
+        while (!pending.isEmpty()) {
+            T destination = begin(pending.removeFirst());
+            if (destination != null) return destination;
+        }
         return null;
+    }
+
+    void synchronize(T step) {
+        if (!transitioning) current = step;
+    }
+
+    T current() {
+        return current;
     }
 }

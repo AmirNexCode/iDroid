@@ -6,84 +6,194 @@ import java.util.Arrays;
 
 public final class SetupStepQueueTest {
     public static void main(String[] args) {
-        callbackAfterBackDoesNotRefreshThePage();
-        successfulProbeDuringFadeInRefreshesTheCurrentPage();
-        rapidOppositeNavigationUsesTheIntendedStep();
-        requestsQueueDuringAnActiveTransition();
-        queuedNextStopsAtARequiredCheck();
+        successfulProbeDuringFadeInRefreshesGpuPage();
+        probeDuringFadeOutRefreshesAfterSettling();
+        backBeforeProbeCompletionDoesNotRedirect();
+        returningToGpuKeepsOutstandingProbeUseful();
+        probeAfterLeavingGpuDoesNotRedirect();
+        doubleStartRendersDeviceBeforeConsumingQueuedNext();
+        disabledDeviceCheckBlocksQueuedNext();
+        requiredGpuRestrictionBlocksQueuedNext();
+        enabledGpuCommandDoesNotPermitNavigation();
+        requiredBackgroundRestrictionBlocksQueuedNext();
+        automaticForwardDestinationChecksIntermediateSteps();
+        backCancelsAutomaticForwardContinuation();
+        rapidNextBackNextUsesEachRenderedStep();
+        blockedNextDoesNotDiscardQueuedBack();
     }
 
-    private static void callbackAfterBackDoesNotRefreshThePage() {
-        SetupStepQueue<String> queue = new SetupStepQueue<>(
-                Arrays.asList("welcome", "device", "gpu", "firmware"), "gpu");
-        long probeRevision = queue.revision();
-        if (!"device".equals(queue.request(-1, false)))
-            throw new AssertionError("Back did not navigate from GPU to device");
-        if (queue.mayRefresh(probeRevision, "gpu", "device"))
-            throw new AssertionError("a stale GPU callback could refresh the page after Back");
-        if (!"device".equals(queue.intended()))
-            throw new AssertionError("the GPU callback changed the intended destination");
+    private static void successfulProbeDuringFadeInRefreshesGpuPage() {
+        SetupStepQueue<String> navigation = navigation("device", true);
+        if (!"gpu".equals(navigation.request(1)))
+            throw new AssertionError("Next did not begin the transition to GPU");
+        navigation.pageRendered("gpu", false);
+        if (navigation.probeCompleted("gpu"))
+            throw new AssertionError("probe rendered before GPU fade-in settled");
+        if (navigation.completeTransition() != null)
+            throw new AssertionError("probe completion redirected navigation");
+        if (!navigation.takeDeferredProbeRefresh())
+            throw new AssertionError("successful probe during fade-in was not refreshed after settle");
     }
 
-    private static void successfulProbeDuringFadeInRefreshesTheCurrentPage() {
-        SetupStepQueue<String> queue = new SetupStepQueue<>(
-                Arrays.asList("welcome", "device", "gpu", "firmware"), "gpu");
-        long probeRevision = queue.revision();
-        if (!queue.mayRefresh(probeRevision, "gpu", "gpu"))
-            throw new AssertionError("a successful GPU result during fade-in was discarded");
-        queue.request(1, true);
-        if (queue.mayRefresh(probeRevision, "gpu", "gpu"))
-            throw new AssertionError("a GPU result refreshed after navigation intent changed");
+    private static void probeDuringFadeOutRefreshesAfterSettling() {
+        SetupStepQueue<String> navigation = navigation("device", true);
+        navigation.request(1);
+        navigation.probeCompleted("gpu");
+        navigation.pageRendered("gpu", false);
+        if (navigation.completeTransition() != null || !navigation.takeDeferredProbeRefresh())
+            throw new AssertionError("probe completed during fade-out was lost before the GPU page settled");
     }
 
-    private static void rapidOppositeNavigationUsesTheIntendedStep() {
-        SetupStepQueue<String> queue = new SetupStepQueue<>(
-                Arrays.asList("welcome", "device", "gpu", "firmware"), "welcome");
-        if (!"device".equals(queue.request(1, false)))
-            throw new AssertionError("Next did not begin the device transition");
-        queue.request(1, true);
-        queue.request(-1, true);
-        queue.request(1, true);
-        if (!"gpu".equals(queue.intended()))
-            throw new AssertionError("Next/Back/Next was not based on each intended step");
-        if (!"gpu".equals(queue.pollNext("device", true)))
-            throw new AssertionError("the final Next destination was not queued");
-        if (!"device".equals(queue.pollNext("gpu", true)) || !"gpu".equals(queue.pollNext("device", true)))
-            throw new AssertionError("the rapid navigation sequence lost an intermediate destination");
+    private static void backBeforeProbeCompletionDoesNotRedirect() {
+        SetupStepQueue<String> navigation = navigation("gpu", true);
+        if (!"device".equals(navigation.request(-1)))
+            throw new AssertionError("Back did not begin transition away from GPU");
+        if (navigation.probeCompleted("gpu"))
+            throw new AssertionError("probe rendered while Back transition was active");
+        navigation.pageRendered("device", true);
+        if (navigation.completeTransition() != null)
+            throw new AssertionError("probe completion redirected after Back");
+        if (navigation.takeDeferredProbeRefresh())
+            throw new AssertionError("a stale GPU result refreshed the Device page");
+        if (!"device".equals(navigation.current()))
+            throw new AssertionError("Back did not remain on Device");
     }
 
-    private static void requestsQueueDuringAnActiveTransition() {
-        SetupStepQueue<String> queue = new SetupStepQueue<>(
-                Arrays.asList("welcome", "device", "gpu", "firmware"), "welcome");
-        if (!"device".equals(queue.request(1, false)))
-            throw new AssertionError("initial transition did not start");
-        if (queue.request(1, true) != null)
-            throw new AssertionError("a queued request started before the active transition ended");
-        if (queue.request(1, true) != null)
-            throw new AssertionError("a second queued request started before the active transition ended");
-        if (!"gpu".equals(queue.pollNext("device", true)))
-            throw new AssertionError("the active transition did not release the first queued destination");
-        if (!"firmware".equals(queue.pollNext("gpu", true)))
-            throw new AssertionError("the active transition queue lost its later destination");
-        if (queue.pollNext("firmware", true) != null)
-            throw new AssertionError("the transition queue was not emptied");
+    private static void returningToGpuKeepsOutstandingProbeUseful() {
+        SetupStepQueue<String> navigation = navigation("gpu", true);
+        navigation.request(-1);
+        navigation.pageRendered("device", true);
+        navigation.completeTransition();
+        if (!"gpu".equals(navigation.request(1)))
+            throw new AssertionError("Next did not return to GPU");
+        navigation.pageRendered("gpu", false);
+        navigation.completeTransition();
+        if (!navigation.probeCompleted("gpu"))
+            throw new AssertionError("outstanding GPU probe did not refresh after returning to GPU");
     }
 
-    private static void queuedNextStopsAtARequiredCheck() {
-        SetupStepQueue<String> queue = new SetupStepQueue<>(
-                Arrays.asList("welcome", "device", "gpu", "background", "firmware"), "welcome");
-        if (!"device".equals(queue.request(1, false)))
-            throw new AssertionError("initial Next did not start the device check");
-        queue.request(1, true);
-        queue.request(1, true);
-        if (queue.pollNext("device", true) == null)
-            throw new AssertionError("valid device check did not allow the GPU step");
-        long probeRevision = queue.revision();
-        if (queue.pollNext("gpu", false) != null)
-            throw new AssertionError("queued Next bypassed a required GPU check");
-        if (!"gpu".equals(queue.intended()))
-            throw new AssertionError("blocked queued navigation did not stop at the required step");
-        if (!queue.mayRefresh(probeRevision, "gpu", "gpu"))
-            throw new AssertionError("blocking queued Next invalidated the current GPU result");
+    private static void probeAfterLeavingGpuDoesNotRedirect() {
+        SetupStepQueue<String> navigation = navigation("gpu", true);
+        navigation.request(-1);
+        navigation.pageRendered("device", true);
+        navigation.completeTransition();
+        if (navigation.probeCompleted("gpu"))
+            throw new AssertionError("probe rendered after the user had left GPU");
+        if (navigation.takeDeferredProbeRefresh())
+            throw new AssertionError("GPU result refreshed while Device was current");
+        if (!"device".equals(navigation.current()))
+            throw new AssertionError("GPU result changed the current step");
+    }
+
+    private static void doubleStartRendersDeviceBeforeConsumingQueuedNext() {
+        SetupStepQueue<String> navigation = navigation("welcome", true);
+        if (!"device".equals(navigation.request(1)))
+            throw new AssertionError("Start did not enter Device");
+        if (navigation.request(1) != null)
+            throw new AssertionError("second Start bypassed the active transition");
+        if (!"welcome".equals(navigation.current()))
+            throw new AssertionError("destination changed before the Activity rendered it");
+        navigation.pageRendered("device", true);
+        if (!"device".equals(navigation.current()))
+            throw new AssertionError("Device was not the rendered intermediate page");
+        if (!"gpu".equals(navigation.completeTransition()))
+            throw new AssertionError("queued Next was not evaluated after Device rendered");
+    }
+
+    private static void disabledDeviceCheckBlocksQueuedNext() {
+        SetupStepQueue<String> navigation = navigation("welcome", true);
+        navigation.request(1);
+        navigation.request(1);
+        navigation.pageRendered("device", false);
+        if (navigation.completeTransition() != null)
+            throw new AssertionError("queued Next bypassed a disabled Device check");
+        if (!"device".equals(navigation.current()))
+            throw new AssertionError("navigation did not stop on the disabled Device check");
+    }
+
+    private static void requiredGpuRestrictionBlocksQueuedNext() {
+        SetupStepQueue<String> navigation = navigation("device", true);
+        navigation.request(1);
+        navigation.request(1);
+        navigation.pageRendered("gpu", false);
+        if (navigation.completeTransition() != null)
+            throw new AssertionError("queued Next bypassed the required GPU restriction");
+        if (!"gpu".equals(navigation.current()))
+            throw new AssertionError("navigation did not stop on the restricted GPU page");
+    }
+
+    private static void enabledGpuCommandDoesNotPermitNavigation() {
+        SetupStepQueue<String> navigation = navigation("device", true);
+        navigation.request(1);
+        navigation.request(1);
+        navigation.pageRendered("gpu", false);
+        if (navigation.completeTransition() != null)
+            throw new AssertionError("enabled GPU retry command was treated as forward navigation permission");
+    }
+
+    private static void requiredBackgroundRestrictionBlocksQueuedNext() {
+        SetupStepQueue<String> navigation = navigation("gpu", true);
+        navigation.request(1);
+        navigation.request(1);
+        navigation.pageRendered("background", false);
+        if (navigation.completeTransition() != null)
+            throw new AssertionError("queued Next bypassed the background-process restriction");
+        if (!"background".equals(navigation.current()))
+            throw new AssertionError("navigation did not stop on the restricted Background page");
+    }
+
+    private static void automaticForwardDestinationChecksIntermediateSteps() {
+        SetupStepQueue<String> navigation = navigation("gpu", true);
+        if (!"background".equals(navigation.request("firmware")))
+            throw new AssertionError("automatic firmware route skipped its adjacent Background step");
+        navigation.pageRendered("background", false);
+        if (navigation.completeTransition() != null)
+            throw new AssertionError("automatic firmware route bypassed a required Background check");
+        if (!"background".equals(navigation.current()))
+            throw new AssertionError("automatic route did not stop at the required step");
+    }
+
+    private static void backCancelsAutomaticForwardContinuation() {
+        SetupStepQueue<String> navigation = navigation("gpu", true);
+        if (!"background".equals(navigation.request("firmware")))
+            throw new AssertionError("automatic route did not begin at the adjacent Background step");
+        navigation.pageRendered("background", true);
+        navigation.request(-1);
+        if (!"gpu".equals(navigation.completeTransition()))
+            throw new AssertionError("Back did not cancel the queued automatic forward continuation");
+    }
+
+    private static void rapidNextBackNextUsesEachRenderedStep() {
+        SetupStepQueue<String> navigation = navigation("welcome", true);
+        navigation.request(1);
+        navigation.request(1);
+        navigation.request(-1);
+        navigation.request(1);
+        navigation.pageRendered("device", true);
+        if (!"gpu".equals(navigation.completeTransition()))
+            throw new AssertionError("first queued Next did not advance from rendered Device");
+        navigation.pageRendered("gpu", true);
+        if (!"device".equals(navigation.completeTransition()))
+            throw new AssertionError("queued Back did not use the rendered GPU step");
+        navigation.pageRendered("device", true);
+        if (!"gpu".equals(navigation.completeTransition()))
+            throw new AssertionError("final Next did not use the rendered Device step");
+    }
+
+    private static void blockedNextDoesNotDiscardQueuedBack() {
+        SetupStepQueue<String> navigation = navigation("device", true);
+        navigation.request(1);
+        navigation.request(1);
+        navigation.request(-1);
+        navigation.pageRendered("gpu", false);
+        if (!"device".equals(navigation.completeTransition()))
+            throw new AssertionError("a blocked Next discarded a later Back action");
+    }
+
+    private static SetupStepQueue<String> navigation(String initial, boolean canAdvance) {
+        SetupStepQueue<String> navigation = new SetupStepQueue<>(
+                Arrays.asList("welcome", "device", "gpu", "background", "firmware"), initial);
+        navigation.pageRendered(initial, canAdvance);
+        return navigation;
     }
 }
